@@ -1,0 +1,7 @@
+**/*
+!dist/extension.cjs
+!assets/icon.png
+!assets/button-dark.svg
+!assets/button-light.svg
+!README.md
+!LICENSE
