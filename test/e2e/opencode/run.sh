@@ -18,6 +18,7 @@ printf '{ "plugins": ["%s/plugin"] }\n' "$repo" >"$dir/proj/.opencode/opencode.j
 export E2E_DUMP="$dir/requests.jsonl"
 node "$repo/test/e2e/opencode/mock-bridge.mjs" "$dir/proj" "$dir/bridge.log" &
 bridge=$!
+export E2E_BRIDGE_PID=$bridge
 trap 'kill $bridge 2>/dev/null || true' EXIT
 sleep 1
 

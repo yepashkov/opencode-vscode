@@ -1,15 +1,17 @@
 {
   "name": "opencode-vscode-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenCode side of opencode-vscode: VS Code editor tools and automatic context",
   "license": "MIT",
   "files": [
     "index.ts",
-    "registry.ts"
+    "registry.ts",
+    "tui.ts"
   ],
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./tui": "./tui.ts"
   },
   "dependencies": {
     "@opencode/plugin": "latest"

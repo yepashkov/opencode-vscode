@@ -1,7 +1,7 @@
 {
   "name": "opencode-vscode",
   "displayName": "OpenCode (ypashkov)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Opens OpenCode in a VS Code terminal and connects it to the editor",
   "categories": [
     "AI"

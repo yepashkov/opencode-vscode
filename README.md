@@ -15,13 +15,16 @@ OpenCode runs agents and plugins in one shared background service, not in the te
 extension and the plugin meet through a small registry:
 
 - Each VS Code window starts a localhost HTTP bridge with a random token and writes
-  `~/.local/state/opencode-vscode/windows/<pid>.json` with the bridge address, token and workspace
-  folders. The file is removed when the window closes; stale files are pruned.
-- The plugin, running in the OpenCode service, picks the window whose workspace folder contains the
-  session's directory. If two windows match, the deepest folder wins, then the most recently
-  focused window.
-- Sessions with no matching window (plain terminals, other projects) get no `vscode_*` tools and no
-  VS Code instructions. Sessions started outside VS Code in a folder that is open in VS Code do get them.
+  `~/.local/state/opencode-vscode/windows/<pid>.json` with the bridge address, token, workspace
+  folders and the process ids of its terminals. The file is removed when the window closes; stale files are pruned.
+- The OpenCode terminal opened by the extension gets `OPENCODE_VSCODE_TERMINAL`. The plugin's TUI part
+  runs there and writes `~/.local/state/opencode-vscode/terminals/<pid>.json` with the sessions it
+  has open. In other terminals and in OpenCode Desktop it does nothing.
+- The plugin, running in the OpenCode service, uses VS Code only for sessions open in such a
+  terminal (and their subagent sessions). If two windows have the session open, the most recently
+  focused one wins.
+- Other sessions (Desktop, plain terminals, `opencode run`) get no `vscode_*` tools and no VS Code instructions,
+  even in a folder that is open in VS Code.
 
 ## Install
 

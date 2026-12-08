@@ -1,10 +1,15 @@
-// Window registry shared by the VS Code extension (writer) and the OpenCode plugin (reader).
-// Each VS Code window writes one file with its bridge address and workspace folders. The plugin
-// picks the window whose folder contains a session's directory.
+// Registry shared by the VS Code extension, the OpenCode TUI plugin and the OpenCode server plugin.
+// Each VS Code window writes one file with its bridge address and the process ids of its terminals.
+// Each OpenCode TUI running in a VS Code OpenCode terminal writes one file with its process ids and
+// the sessions it has open. The server plugin uses VS Code only for those sessions, so sessions
+// driven from other clients (Desktop, plain terminals) never reach the editor.
 
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+
+/** Set by the extension on OpenCode terminals. */
+export const TERMINAL_ENV = "OPENCODE_VSCODE_TERMINAL";
 
 export interface WindowEntry {
   /** Extension host process id; also the file name. */
@@ -12,24 +17,39 @@ export interface WindowEntry {
   url: string;
   token: string;
   folders: string[];
+  /** Process ids of this window's terminals (shell processes). */
+  terminals?: number[];
   /** Date.now() when the window last gained focus, 0 if never. */
   focusedAt: number;
 }
 
-export function registryDir(home: string = homedir()): string {
-  return path.join(home, ".local", "state", "opencode-vscode", "windows");
+export interface TerminalEntry {
+  /** OpenCode TUI process id; also the file name. */
+  pid: number;
+  /** Parent process id, in case the terminal's shell process is a launcher. */
+  ppid: number;
+  /** Session ids open in this TUI, with their root sessions. */
+  sessions: string[];
 }
 
-export function writeWindow(entry: WindowEntry, dir: string = registryDir()): void {
+function stateDir(home: string): string {
+  return path.join(home, ".local", "state", "opencode-vscode");
+}
+
+export function registryDir(home: string = homedir()): string {
+  return path.join(stateDir(home), "windows");
+}
+
+export function terminalsDir(home: string = homedir()): string {
+  return path.join(stateDir(home), "terminals");
+}
+
+function writeEntry(dir: string, entry: { pid: number }): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `${entry.pid}.json`);
   const temp = `${file}.tmp`;
   writeFileSync(temp, JSON.stringify(entry), { mode: 0o600 });
   renameSync(temp, file);
-}
-
-export function removeWindow(pid: number, dir: string = registryDir()): void {
-  rmSync(path.join(dir, `${pid}.json`), { force: true });
 }
 
 function isAlive(pid: number): boolean {
@@ -41,19 +61,19 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/** Live windows. Files of processes that no longer exist are deleted. */
-export function readWindows(dir: string = registryDir()): WindowEntry[] {
+/** Entries of live processes. Files of processes that no longer exist are deleted. */
+function readEntries<T extends { pid: number }>(dir: string): T[] {
   let names: string[];
   try {
     names = readdirSync(dir);
   } catch {
     return [];
   }
-  const entries: WindowEntry[] = [];
+  const entries: T[] = [];
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
     try {
-      const entry = JSON.parse(readFileSync(path.join(dir, name), "utf8")) as WindowEntry;
+      const entry = JSON.parse(readFileSync(path.join(dir, name), "utf8")) as T;
       if (!isAlive(entry.pid)) {
         rmSync(path.join(dir, name), { force: true });
         continue;
@@ -64,32 +84,49 @@ export function readWindows(dir: string = registryDir()): WindowEntry[] {
   return entries;
 }
 
-function isWithin(parent: string, child: string, api: typeof path.posix): boolean {
-  const relative = api.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !api.isAbsolute(relative));
+export function writeWindow(entry: WindowEntry, dir: string = registryDir()): void {
+  writeEntry(dir, entry);
+}
+
+export function removeWindow(pid: number, dir: string = registryDir()): void {
+  rmSync(path.join(dir, `${pid}.json`), { force: true });
+}
+
+export function readWindows(dir: string = registryDir()): WindowEntry[] {
+  return readEntries<WindowEntry>(dir);
+}
+
+export function writeTerminal(entry: TerminalEntry, dir: string = terminalsDir()): void {
+  writeEntry(dir, entry);
+}
+
+export function removeTerminal(pid: number, dir: string = terminalsDir()): void {
+  rmSync(path.join(dir, `${pid}.json`), { force: true });
+}
+
+export function readTerminals(dir: string = terminalsDir()): TerminalEntry[] {
+  return readEntries<TerminalEntry>(dir);
 }
 
 /**
- * The window for a session directory. A window whose folder contains the directory beats one
- * whose folder is inside it; then the deepest folder wins; then the most recently focused window.
+ * The window for a session, given the session and its ancestors: one whose terminal runs a TUI that
+ * has any of them open. If several windows match, the most recently focused one wins.
  */
 export function matchWindow(
-  entries: readonly WindowEntry[],
-  directory: string,
-  api: typeof path.posix = path,
+  windows: readonly WindowEntry[],
+  terminals: readonly TerminalEntry[],
+  sessionIDs: readonly string[],
 ): WindowEntry | undefined {
-  let best: { entry: WindowEntry; rank: [number, number, number] } | undefined;
-  for (const entry of entries) {
-    for (const folder of entry.folders) {
-      let rank: [number, number, number] | undefined;
-      if (isWithin(folder, directory, api)) rank = [2, folder.length, entry.focusedAt];
-      else if (isWithin(directory, folder, api)) rank = [1, -folder.length, entry.focusedAt];
-      if (rank && (!best || compareRanks(rank, best.rank) > 0)) best = { entry, rank };
-    }
+  const pids = new Set<number>();
+  for (const entry of terminals) {
+    if (!entry.sessions.some((id) => sessionIDs.includes(id))) continue;
+    pids.add(entry.pid);
+    pids.add(entry.ppid);
   }
-  return best?.entry;
-}
-
-function compareRanks(a: [number, number, number], b: [number, number, number]): number {
-  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  let best: WindowEntry | undefined;
+  for (const window of windows) {
+    const owns = window.terminals?.some((pid) => pids.has(pid));
+    if (owns && (!best || window.focusedAt > best.focusedAt)) best = window;
+  }
+  return best;
 }

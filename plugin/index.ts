@@ -1,12 +1,14 @@
 import { Plugin } from "@opencode/plugin";
-import { matchWindow, readWindows, type WindowEntry } from "./registry.ts";
+import { matchWindow, readTerminals, readWindows, type WindowEntry } from "./registry.ts";
 
 const MAX_RESULT_BYTES = 50 * 1024;
 const MAX_RESULT_LINES = 2000;
-const DIRECTORY_TTL_MS = 10_000;
+const SESSION_TTL_MS = 10_000;
+const PUBLISH_RETRIES = 4;
+const PUBLISH_RETRY_MS = 250;
 const CONTEXT_ENTRY_KEY = "vscode";
 
-// Added to the system prompt of sessions whose directory is open in a VS Code window.
+// Added to the system prompt of sessions open in a VS Code OpenCode terminal.
 const PROMPT_SECTION = [
   [
     "You are running inside VS Code with a live editor bridge. Lines and columns in bridge input and output are 1-based.",
@@ -221,28 +223,56 @@ function truncate(text: string): string {
 export default Plugin.define({
   id: "opencode-vscode",
   async setup(ctx) {
-    const directories = new Map<string, { directory: string; at: number }>();
+    const sessions = new Map<
+      string,
+      { directory: string; parentID: string | undefined; at: number }
+    >();
     // Last automatic context sent per session: editor key and failed command id.
     const sent = new Map<string, { key?: string; commandId?: string }>();
+    // Sessions whose context entry was removed in this service run (it may predate a restart).
+    const cleared = new Set<string>();
 
-    const sessionDirectory = async (sessionID: string): Promise<string | undefined> => {
-      const cached = directories.get(sessionID);
-      if (cached && Date.now() - cached.at < DIRECTORY_TTL_MS) return cached.directory;
+    const sessionInfo = async (sessionID: string) => {
+      const cached = sessions.get(sessionID);
+      if (cached && Date.now() - cached.at < SESSION_TTL_MS) return cached;
       try {
         const session = await ctx.session.get({ sessionID });
-        const directory = session.location.directory;
-        directories.set(sessionID, { directory, at: Date.now() });
-        return directory;
+        const info = {
+          directory: session.location.directory as string,
+          parentID: session.parentID as string | undefined,
+          at: Date.now(),
+        };
+        sessions.set(sessionID, info);
+        return info;
       } catch {
         return undefined;
       }
     };
 
+    // Only sessions open in a VS Code OpenCode terminal (or their subagent sessions) use the editor.
     const findWindow = async (sessionID: string) => {
-      const directory = await sessionDirectory(sessionID);
-      if (!directory) return undefined;
-      const window = matchWindow(readWindows(), directory);
-      return window ? { window, directory } : undefined;
+      const info = await sessionInfo(sessionID);
+      if (!info) return undefined;
+      const chain = [sessionID];
+      let parentID = info.parentID;
+      for (let depth = 0; parentID && depth < 20; depth++) {
+        chain.push(parentID);
+        parentID = (await sessionInfo(parentID))?.parentID;
+      }
+      const window = matchWindow(readWindows(), readTerminals(), chain);
+      return window ? { window, directory: info.directory } : undefined;
+    };
+
+    // A new session's first prompt can arrive before the TUI has published it.
+    const prompted = new Set<string>();
+    const findWindowSoon = async (sessionID: string) => {
+      const retries = prompted.has(sessionID) ? 0 : PUBLISH_RETRIES;
+      prompted.add(sessionID);
+      for (let attempt = 0; ; attempt++) {
+        const found = await findWindow(sessionID);
+        if (found || attempt >= retries || readTerminals().length === 0) return found;
+        await new Promise((resolve) => setTimeout(resolve, PUBLISH_RETRY_MS));
+      }
     };
 
     await ctx.tool.transform((editor) => {
@@ -261,7 +291,7 @@ export default Plugin.define({
             const found = await findWindow(context.sessionID);
             if (!found) {
               throw new Error(
-                "No VS Code window has this session's directory open (is the opencode-vscode extension running?).",
+                "This session is not open in a VS Code OpenCode terminal (opencode-vscode extension).",
               );
             }
             const params = { ...(input as Record<string, unknown>), cwd: found.directory };
@@ -296,7 +326,7 @@ export default Plugin.define({
     await ctx.session.hook("prompt", async (event) => {
       const sessionID = event.sessionID;
       const previous = sent.get(sessionID);
-      const found = await findWindow(sessionID);
+      const found = await findWindowSoon(sessionID);
       let summary:
         | { enabled?: boolean; key?: string; commandId?: string; text?: string }
         | undefined;
@@ -309,8 +339,9 @@ export default Plugin.define({
       }
       try {
         if (!summary?.enabled || !summary.text) {
-          if (previous) {
+          if (previous || !cleared.has(sessionID)) {
             sent.delete(sessionID);
+            cleared.add(sessionID);
             await ctx.session.instructions.entry.remove({ sessionID, key: CONTEXT_ENTRY_KEY });
           }
           return;
@@ -318,6 +349,7 @@ export default Plugin.define({
         // The entry holds the full current state; replace it only when something changed.
         if (previous?.key === summary.key && previous?.commandId === summary.commandId) return;
         sent.set(sessionID, { key: summary.key, commandId: summary.commandId });
+        cleared.delete(sessionID);
         await ctx.session.instructions.entry.put({
           sessionID,
           key: CONTEXT_ENTRY_KEY,

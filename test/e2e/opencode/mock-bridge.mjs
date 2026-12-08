@@ -44,6 +44,8 @@ server.listen(0, "127.0.0.1", () => {
     url: `http://127.0.0.1:${port}`,
     token,
     folders: [projectDir],
+    // dump-plugin.ts publishes the sessions with this pid as the terminal's parent.
+    terminals: [process.pid],
     focusedAt: Date.now(),
   });
   console.log(`mock bridge on ${port}`);
